@@ -1,4 +1,5 @@
 import { CharacteristicValue, PlatformAccessory, Service } from 'homebridge';
+import type { Client } from '@yosnightfly/electra-smart-js-client';
 import { ElectraSmartPlatform } from './platform.js';
 
 type ElectraHvacMode = 'COOL' | 'HEAT' | 'AUTO';
@@ -12,6 +13,19 @@ const HOMEKIT_MIN_CURRENT_TEMPERATURE = -270;
 const HOMEKIT_MAX_CURRENT_TEMPERATURE = 100;
 const DEFAULT_CURRENT_TEMPERATURE = 22;
 const POST_COMMAND_POLL_DELAYS_MS = [2000, 10000];
+// After HomeKit changes a value, trust the requested value over telemetry for
+// this long, since the cloud can still report the previous value for a while.
+const REQUESTED_STATE_GRACE_MS = 15000;
+// HomeKit may set both thresholds at once (Auto mode); merge them into one command.
+const TEMPERATURE_DEBOUNCE_MS = 500;
+
+type FanSpeed = 'AUTO' | 'LOW' | 'MED' | 'HIGH';
+const FAN_SPEED_TO_HOMEKIT: Record<FanSpeed, number> = {
+  AUTO: 0,
+  LOW: 25,
+  MED: 50,
+  HIGH: 100,
+};
 
 interface ElectraStatus {
   oper?: {
@@ -36,7 +50,15 @@ export class ElectraPlatformAccessory {
   // Cache to store the last status and avoid "Slow to respond" warnings
   private lastStatus: ElectraStatus | null = null;
   private requestedActiveState: boolean | null = null;
+  private requestedActiveStateAt = 0;
   private requestedTargetMode: ElectraHvacMode | null = null;
+  private requestedTargetModeAt = 0;
+  private requestedTemperature: number | null = null;
+  private requestedTemperatureAt = 0;
+  private requestedFanSpeed: FanSpeed | null = null;
+  private requestedFanSpeedAt = 0;
+  private pendingThresholds: { cool?: number; heat?: number } = {};
+  private pendingTemperatureCommand: Promise<void> | null = null;
   // Track the last telemetry error to avoid spamming logs
   private lastTelemetryErrorMessage?: string;
   private lastTelemetryErrorCount = 0;
@@ -172,7 +194,7 @@ export class ElectraPlatformAccessory {
         minValue: HOMEKIT_MIN_TARGET_TEMPERATURE,
         maxValue: HOMEKIT_MAX_TARGET_TEMPERATURE,
       })
-      .onSet(this.setTargetTemperature.bind(this))
+      .onSet(value => this.setThresholdTemperature('cool', value))
       .onGet(() => {
         return this.getHomeKitTargetTemperature();
       });
@@ -188,7 +210,7 @@ export class ElectraPlatformAccessory {
         minValue: HOMEKIT_MIN_TARGET_TEMPERATURE,
         maxValue: HOMEKIT_MAX_TARGET_TEMPERATURE,
       })
-      .onSet(this.setTargetTemperature.bind(this))
+      .onSet(value => this.setThresholdTemperature('heat', value))
       .onGet(() => {
         return this.getHomeKitTargetTemperature();
       });
@@ -214,11 +236,12 @@ export class ElectraPlatformAccessory {
       .onSet(async value => {
         if (value === 1) {
           this.platform.log.info('Resetting filter status for AC...');
-          await this.platform.client?.sendCommand(
-            this.accessory.context.device.id,
-            { CLEAR_FILT: 'OFF' },
+          await this.runCommand('reset filter', client =>
+            client.sendCommand(this.accessory.context.device.id, {
+              CLEAR_FILT: 'OFF',
+            }),
           );
-          setTimeout(() => this.pollDeviceStatus(), 2000);
+          this.schedulePostCommandPolls('reset filter');
         }
       });
 
@@ -290,29 +313,70 @@ export class ElectraPlatformAccessory {
     return 1;
   }
 
+  private isFresh(requestedAt: number): boolean {
+    return Date.now() - requestedAt < REQUESTED_STATE_GRACE_MS;
+  }
+
   private getActiveState(): CharacteristicValue {
+    // Right after a HomeKit power command, show what was asked for instead of
+    // stale telemetry, so the switch does not flick back.
+    if (
+      this.requestedActiveState !== null &&
+      this.isFresh(this.requestedActiveStateAt)
+    ) {
+      return this.requestedActiveState ? 1 : 0;
+    }
     return this.getModeActiveState() ?? 0;
   }
 
+  /**
+   * The mode the AC is in now: a fresh HomeKit request, else telemetry.
+   * Null when off or in a mode HomeKit cannot show (DRY, FAN).
+   */
+  private getEffectiveTargetMode(): ElectraHvacMode | null {
+    if (this.requestedTargetMode && this.isFresh(this.requestedTargetModeAt)) {
+      return this.requestedTargetMode;
+    }
+    return this.targetModeFromOper(this.lastStatus?.oper?.AC_MODE);
+  }
+
   private getCurrentState(): CharacteristicValue {
+    const State = this.platform.Characteristic.CurrentHeaterCoolerState;
     if (this.getActiveState() === 0) {
-      return this.platform.Characteristic.CurrentHeaterCoolerState.IDLE;
+      return State.IDLE;
     }
 
-    const mode = this.lastStatus?.oper?.AC_MODE;
-    if (mode === 'COOL') {
-      return this.platform.Characteristic.CurrentHeaterCoolerState.COOLING;
+    const mode = this.getEffectiveTargetMode();
+    if (!mode) {
+      return State.IDLE;
     }
-    if (mode === 'HEAT') {
-      return this.platform.Characteristic.CurrentHeaterCoolerState.HEATING;
+
+    const current = this.readCurrentTemperature();
+    if (current === null) {
+      // No room reading: fall back to the mode alone.
+      return mode === 'COOL'
+        ? State.COOLING
+        : mode === 'HEAT'
+          ? State.HEATING
+          : State.IDLE;
     }
-    return this.platform.Characteristic.CurrentHeaterCoolerState.IDLE;
+
+    // Electra does not report compressor activity, so compare the room
+    // temperature with the setpoint: once it is reached, the AC is idle.
+    const target = this.getHomeKitTargetTemperature();
+    if ((mode === 'COOL' || mode === 'AUTO') && current > target) {
+      return State.COOLING;
+    }
+    if ((mode === 'HEAT' || mode === 'AUTO') && current < target) {
+      return State.HEATING;
+    }
+    return State.IDLE;
   }
 
   private getTargetState(): CharacteristicValue {
-    const preferred =
-      this.requestedTargetMode ??
-      this.targetModeFromOper(this.lastStatus?.oper?.AC_MODE);
+    // The device's real mode wins (it may have been changed from the remote or
+    // the Electra app), except right after a HomeKit request while telemetry lags.
+    const preferred = this.getEffectiveTargetMode() ?? this.requestedTargetMode;
     return this.targetStateCharacteristicForMode(preferred ?? 'AUTO');
   }
 
@@ -405,12 +469,46 @@ export class ElectraPlatformAccessory {
     }
   }
 
+  /**
+   * Runs a cloud command. On failure, logs it and throws a HAP error so the
+   * Home app shows "No Response" instead of pretending the change worked.
+   */
+  private async runCommand(
+    action: string,
+    command: (client: Client) => Promise<unknown>,
+  ): Promise<void> {
+    const hap = this.platform.api.hap;
+    const client = this.platform.client;
+    if (!client) {
+      this.platform.log.error(
+        `[${this.accessory.displayName}] Cannot ${action}: Electra client is not connected`,
+      );
+      throw new hap.HapStatusError(
+        hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE,
+      );
+    }
+
+    try {
+      await command(client);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.platform.log.error(
+        `[${this.accessory.displayName}] Failed to ${action}: ${message}`,
+      );
+      throw new hap.HapStatusError(
+        hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE,
+      );
+    }
+  }
+
   private async setMode(mode: ElectraCommandMode, reason: string) {
     this.platform.debugLog(
       `[${this.accessory.displayName}] Sending setMode(${mode}) for ${reason}; last telemetry before command: ${this.telemetrySummary()}`,
     );
 
-    await this.platform.client?.setMode(this.accessory.context.device.id, mode);
+    await this.runCommand(`set mode ${mode}`, client =>
+      client.setMode(this.accessory.context.device.id, mode),
+    );
 
     this.platform.debugLog(
       `[${this.accessory.displayName}] setMode(${mode}) completed without API error`,
@@ -420,23 +518,18 @@ export class ElectraPlatformAccessory {
   }
 
   private getRotationSpeed(): CharacteristicValue {
-    const speed = this.lastStatus?.oper?.FANSPD;
-    if (speed === 'HIGH') {
-      return 100;
+    if (this.requestedFanSpeed && this.isFresh(this.requestedFanSpeedAt)) {
+      return FAN_SPEED_TO_HOMEKIT[this.requestedFanSpeed];
     }
-    if (speed === 'MED') {
-      return 50;
-    }
-    if (speed === 'LOW') {
-      return 25;
-    }
-    return 0;
+    const speed = this.lastStatus?.oper?.FANSPD as FanSpeed | undefined;
+    return (speed && FAN_SPEED_TO_HOMEKIT[speed]) ?? 0;
   }
 
-  private getCurrentTemperature(): number {
+  /** Room temperature from telemetry, or null when there is no valid reading. */
+  private readCurrentTemperature(): number | null {
     const rawTemperature = Number(this.lastStatus?.diag?.I_RAT);
     if (!Number.isFinite(rawTemperature)) {
-      return DEFAULT_CURRENT_TEMPERATURE;
+      return null;
     }
 
     const temperature =
@@ -447,10 +540,21 @@ export class ElectraPlatformAccessory {
     return temperature >= HOMEKIT_MIN_CURRENT_TEMPERATURE &&
       temperature <= HOMEKIT_MAX_CURRENT_TEMPERATURE
       ? temperature
-      : DEFAULT_CURRENT_TEMPERATURE;
+      : null;
+  }
+
+  private getCurrentTemperature(): number {
+    return this.readCurrentTemperature() ?? DEFAULT_CURRENT_TEMPERATURE;
   }
 
   private getHomeKitTargetTemperature(): number {
+    if (
+      this.requestedTemperature !== null &&
+      this.isFresh(this.requestedTemperatureAt)
+    ) {
+      return this.requestedTemperature;
+    }
+
     const targetTemperature = parseInt(
       this.lastStatus?.oper?.SPT ?? DEFAULT_TARGET_TEMPERATURE.toString(),
       10,
@@ -474,44 +578,117 @@ export class ElectraPlatformAccessory {
   async setActive(value: CharacteristicValue) {
     const active = value === 1;
     this.requestedActiveState = active;
+    this.requestedActiveStateAt = Date.now();
 
-    if (active) {
-      const mode = this.resolvePowerOnMode();
+    try {
+      if (active) {
+        const mode = this.resolvePowerOnMode();
 
-      this.platform.debugLog(
-        `[${this.accessory.displayName}] Turning ON AC using requested mode: ${mode}`,
-      );
+        this.platform.debugLog(
+          `[${this.accessory.displayName}] Turning ON AC using requested mode: ${mode}`,
+        );
 
-      await this.setMode(mode, 'HomeKit Active=1');
+        await this.setMode(mode, 'HomeKit Active=1');
 
-      this.platform.log.info(
-        `[${this.accessory.displayName}] AC Active set to: ${mode}`,
-      );
-    } else {
-      await this.setMode('STBY', 'HomeKit Active=0');
+        this.platform.log.info(
+          `[${this.accessory.displayName}] AC Active set to: ${mode}`,
+        );
+      } else {
+        await this.setMode('STBY', 'HomeKit Active=0');
 
-      this.platform.log.info(
-        `[${this.accessory.displayName}] AC Active set to: STBY`,
-      );
+        this.platform.log.info(
+          `[${this.accessory.displayName}] AC Active set to: STBY`,
+        );
+      }
+    } catch (error) {
+      // The command failed: go back to showing what telemetry reports.
+      this.requestedActiveState = null;
+      this.requestedActiveStateAt = 0;
+      throw error;
     }
   }
 
-  async setTargetTemperature(value: CharacteristicValue) {
-    const targetTemperature = this.clampTargetTemperature(value as number);
+  /**
+   * HomeKit sets the cooling and/or heating threshold, but Electra has a
+   * single setpoint. Collect the thresholds set within a short window and send
+   * one temperature command for all of them.
+   */
+  private setThresholdTemperature(
+    kind: 'cool' | 'heat',
+    value: CharacteristicValue,
+  ): Promise<void> {
+    this.pendingThresholds[kind] = this.clampTargetTemperature(value as number);
 
-    await this.platform.client?.setTemperature(
-      this.accessory.context.device.id,
-      targetTemperature,
-    );
+    if (!this.pendingTemperatureCommand) {
+      this.pendingTemperatureCommand = new Promise<void>(resolve =>
+        setTimeout(resolve, TEMPERATURE_DEBOUNCE_MS),
+      ).then(() => {
+        const thresholds = this.pendingThresholds;
+        this.pendingThresholds = {};
+        this.pendingTemperatureCommand = null;
+        return this.setTargetTemperature(
+          this.resolveSetpoint(thresholds),
+        );
+      });
+    }
+
+    return this.pendingTemperatureCommand;
+  }
+
+  private resolveSetpoint({ cool, heat }: { cool?: number; heat?: number }) {
+    const mode = this.getEffectiveTargetMode();
+    if (mode === 'COOL' && cool !== undefined) {
+      return cool;
+    }
+    if (mode === 'HEAT' && heat !== undefined) {
+      return heat;
+    }
+    if (cool !== undefined && heat !== undefined) {
+      // Both ends of an Auto range: aim for the middle.
+      return this.clampTargetTemperature(Math.round((cool + heat) / 2));
+    }
+    return cool ?? heat ?? this.getHomeKitTargetTemperature();
+  }
+
+  async setTargetTemperature(targetTemperature: number) {
+    this.requestedTemperature = targetTemperature;
+    this.requestedTemperatureAt = Date.now();
+
+    try {
+      await this.runCommand(`set temperature ${targetTemperature}`, client =>
+        client.setTemperature(
+          this.accessory.context.device.id,
+          targetTemperature,
+        ),
+      );
+    } catch (error) {
+      this.requestedTemperature = null;
+      this.requestedTemperatureAt = 0;
+      throw error;
+    }
+
     this.platform.log.info(
       `[${this.accessory.displayName}] Target temperature set to: ${targetTemperature}`,
     );
+
+    // Electra has one setpoint: show it on both thresholds.
+    this.service.updateCharacteristic(
+      this.platform.Characteristic.CoolingThresholdTemperature,
+      targetTemperature,
+    );
+    this.service.updateCharacteristic(
+      this.platform.Characteristic.HeatingThresholdTemperature,
+      targetTemperature,
+    );
+    this.schedulePostCommandPolls(`setTemperature(${targetTemperature})`);
   }
 
   async setTargetState(value: CharacteristicValue) {
     const mode = this.targetModeFromCharacteristicValue(value) ?? 'AUTO';
+    const previousMode = this.requestedTargetMode;
 
     this.requestedTargetMode = mode;
+    this.requestedTargetModeAt = Date.now();
     this.persistTargetMode(mode);
 
     this.platform.debugLog(
@@ -529,7 +706,17 @@ export class ElectraPlatformAccessory {
     // cache can still report the old mode until the next poll and would otherwise
     // immediately undo the standby command.
     if (activeRequested) {
-      await this.setMode(mode, 'HomeKit TargetHeaterCoolerState');
+      try {
+        await this.setMode(mode, 'HomeKit TargetHeaterCoolerState');
+      } catch (error) {
+        // The AC did not change mode: forget the request.
+        this.requestedTargetMode = previousMode;
+        this.requestedTargetModeAt = 0;
+        if (previousMode) {
+          this.persistTargetMode(previousMode);
+        }
+        throw error;
+      }
       this.platform.log.info(
         `[${this.accessory.displayName}] Target state set to: ${mode}`,
       );
@@ -538,15 +725,25 @@ export class ElectraPlatformAccessory {
 
   async setRotationSpeed(value: CharacteristicValue) {
     const speed = value as number;
-    const electraSpeed =
+    const electraSpeed: FanSpeed =
       speed > 75 ? 'HIGH' : speed > 45 ? 'MED' : speed > 10 ? 'LOW' : 'AUTO';
-    await this.platform.client?.setFanSpeed(
-      this.accessory.context.device.id,
-      electraSpeed,
-    );
+    this.requestedFanSpeed = electraSpeed;
+    this.requestedFanSpeedAt = Date.now();
+
+    try {
+      await this.runCommand(`set fan speed ${electraSpeed}`, client =>
+        client.setFanSpeed(this.accessory.context.device.id, electraSpeed),
+      );
+    } catch (error) {
+      this.requestedFanSpeed = null;
+      this.requestedFanSpeedAt = 0;
+      throw error;
+    }
+
     this.platform.log.info(
       `[${this.accessory.displayName}] Fan speed set to: ${electraSpeed}`,
     );
+    this.schedulePostCommandPolls(`setFanSpeed(${electraSpeed})`);
   }
 
   async setCustomMode(mode: ElectraCustomMode) {
@@ -564,8 +761,18 @@ export class ElectraPlatformAccessory {
     }
 
     this.lastStatus = status;
-    this.requestedActiveState = null;
+    if (!this.isFresh(this.requestedActiveStateAt)) {
+      this.requestedActiveState = null;
+    }
     this.logStatusSnapshot(status);
+
+    // Keep the remembered mode in sync with changes made outside HomeKit, so
+    // powering on from HomeKit resumes the mode the AC actually last used.
+    const deviceMode = this.targetModeFromOper(status.oper?.AC_MODE);
+    if (deviceMode && !this.isFresh(this.requestedTargetModeAt)) {
+      this.requestedTargetMode = deviceMode;
+      this.persistTargetMode(deviceMode);
+    }
 
     // Push updates to Homebridge immediately
     this.service.updateCharacteristic(
