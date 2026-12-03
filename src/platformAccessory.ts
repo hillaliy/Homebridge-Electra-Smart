@@ -30,6 +30,9 @@ const FAN_SPEED_TO_HOMEKIT: Record<FanSpeed, number> = {
 interface ElectraStatus {
   oper?: {
     AC_MODE?: string;
+    // Present on some units (e.g. wall-mounted): power is switched with this
+    // flag, and AC_MODE keeps the last mode while the unit is off.
+    TURN_ON_OFF?: string;
     AC_STSRC?: string;
     SPT?: string;
     FANSPD?: string;
@@ -301,7 +304,16 @@ export class ElectraPlatformAccessory {
   }
 
   // Logic Helpers (Using lastStatus cache)
+  /** True for units that switch power with TURN_ON_OFF instead of AC_MODE=STBY. */
+  private hasOnOffFlag(): boolean {
+    return this.lastStatus?.oper?.TURN_ON_OFF !== undefined;
+  }
+
   private getModeActiveState(): CharacteristicValue | null {
+    if (this.hasOnOffFlag()) {
+      return this.lastStatus?.oper?.TURN_ON_OFF === 'OFF' ? 0 : 1;
+    }
+
     const mode = this.lastStatus?.oper?.AC_MODE;
     if (!mode) {
       return null;
@@ -451,6 +463,7 @@ export class ElectraPlatformAccessory {
   private telemetrySummary() {
     return (
       `AC_MODE=${this.lastStatus?.oper?.AC_MODE ?? 'unknown'}, ` +
+      `TURN_ON_OFF=${this.lastStatus?.oper?.TURN_ON_OFF ?? 'n/a'}, ` +
       `AC_STSRC=${this.lastStatus?.oper?.AC_STSRC ?? 'unknown'}, ` +
       `I_ON_OFF_STAT=${this.lastStatus?.diag?.I_ON_OFF_STAT ?? 'unknown'}, ` +
       `SPT=${this.lastStatus?.oper?.SPT ?? 'unknown'}, ` +
@@ -506,6 +519,7 @@ export class ElectraPlatformAccessory {
       `[${this.accessory.displayName}] Sending setMode(${mode}) for ${reason}; last telemetry before command: ${this.telemetrySummary()}`,
     );
 
+    // The client switches TURN_ON_OFF instead of AC_MODE on units that use it.
     await this.runCommand(`set mode ${mode}`, client =>
       client.setMode(this.accessory.context.device.id, mode),
     );
@@ -808,13 +822,14 @@ export class ElectraPlatformAccessory {
       this.getHomeKitTargetTemperature(),
     );
 
+    const isOn = this.getModeActiveState() === 1;
     this.dryService?.updateCharacteristic(
       this.platform.Characteristic.On,
-      status.oper?.AC_MODE === 'DRY',
+      isOn && status.oper?.AC_MODE === 'DRY',
     );
     this.fanModeService?.updateCharacteristic(
       this.platform.Characteristic.On,
-      status.oper?.AC_MODE === 'FAN',
+      isOn && status.oper?.AC_MODE === 'FAN',
     );
   }
 
@@ -822,6 +837,7 @@ export class ElectraPlatformAccessory {
     this.platform.debugLog(
       `[${this.accessory.displayName}] Telemetry snapshot: ` +
         `AC_MODE=${status.oper?.AC_MODE ?? 'unknown'}, ` +
+        `TURN_ON_OFF=${status.oper?.TURN_ON_OFF ?? 'n/a'}, ` +
         `AC_STSRC=${status.oper?.AC_STSRC ?? 'unknown'}, ` +
         `I_ON_OFF_STAT=${status.diag?.I_ON_OFF_STAT ?? 'unknown'}, ` +
         `MAIN_PWR_STATUS=${status.diag?.MAIN_PWR_STATUS ?? 'unknown'}, ` +
